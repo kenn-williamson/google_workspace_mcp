@@ -7,6 +7,7 @@ This module provides MCP tools for interacting with the Gmail API.
 import logging
 import asyncio
 import base64
+import re
 import ssl
 import mimetypes
 from html.parser import HTMLParser
@@ -39,26 +40,41 @@ GMAIL_METADATA_HEADERS = ["Subject", "From", "To", "Cc", "Message-ID", "Date"]
 
 
 class _HTMLTextExtractor(HTMLParser):
-    """Extract readable text from HTML using stdlib."""
+    """Extract readable text from HTML using stdlib, preserving line breaks."""
+
+    _BLOCK_TAGS = frozenset(
+        {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "blockquote"}
+    )
 
     def __init__(self):
         super().__init__()
         self._text = []
-        self._skip = False
+        self._skip_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        self._skip = tag in ("script", "style")
+        if tag in ("script", "style"):
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            if tag == "br":
+                self._text.append("\n")
+            elif tag in self._BLOCK_TAGS:
+                self._text.append("\n")
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
-            self._skip = False
+            self._skip_depth = max(0, self._skip_depth - 1)
+        elif self._skip_depth == 0 and tag in self._BLOCK_TAGS:
+            self._text.append("\n")
 
     def handle_data(self, data):
-        if not self._skip:
+        if self._skip_depth == 0:
             self._text.append(data)
 
     def get_text(self) -> str:
-        return " ".join("".join(self._text).split())
+        text = "".join(self._text)
+        # Collapse 3+ consecutive newlines to at most one blank line
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
 
 
 def _html_to_text(html: str) -> str:
@@ -69,6 +85,64 @@ def _html_to_text(html: str) -> str:
         return parser.get_text()
     except Exception:
         return html
+
+
+def _plain_text_to_html(text: str) -> str:
+    """Convert a plain-text email body into Gmail-native HTML format.
+
+    Gmail uses <div dir="ltr"> wrappers with <br><br> for paragraph breaks
+    and <br> for single line breaks — not <p> tags.
+    """
+    import html as html_lib
+    escaped = html_lib.escape(text.rstrip())
+    # Single newlines → <br>, double newlines → <br><br>
+    body = escaped.replace("\n\n", "<br><br>").replace("\n", "<br>")
+    return f'<div dir="ltr"><div dir="ltr">{body}</div></div>'
+
+
+async def _fetch_gmail_signature(service, from_email: Optional[str] = None) -> str:
+    """
+    Fetch the Gmail signature for the given alias or the default sendAs address.
+
+    Returns empty string on any error so callers degrade gracefully.
+    """
+    try:
+        send_as_list = await asyncio.to_thread(
+            service.users().settings().sendAs().list(userId="me").execute
+        )
+        send_as_addresses = send_as_list.get("sendAs", [])
+
+        if from_email:
+            for send_as in send_as_addresses:
+                if send_as.get("sendAsEmail", "").lower() == from_email.lower():
+                    return send_as.get("signature", "")
+        else:
+            for send_as in send_as_addresses:
+                if send_as.get("isDefault"):
+                    return send_as.get("signature", "")
+
+        return ""
+    except Exception as e:
+        logger.debug(f"[_fetch_gmail_signature] Failed to fetch signature: {e}")
+        return ""
+
+
+def _append_signature_to_body(body: str, signature: str, body_format: str) -> str:
+    """
+    Append a Gmail signature to an email body.
+
+    For HTML bodies, appends the raw signature HTML with a '<br><br>--<br>' separator.
+    For plain text bodies, converts the signature to plain text and appends with the
+    RFC 3676 '\\n\\n-- \\n' separator.
+    """
+    if not signature:
+        return body
+
+    if body_format == "html":
+        return body + "<br>--<br>" + signature
+    else:
+        plain_signature = _html_to_text(signature)
+        return body.rstrip() + "\n-- \n" + plain_signature
 
 
 def _extract_message_body(payload):
@@ -241,6 +315,7 @@ def _prepare_gmail_message(
     from_email: Optional[str] = None,
     from_name: Optional[str] = None,
     attachments: Optional[List[Dict[str, str]]] = None,
+    html_alternative: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
     """
     Prepare a Gmail message with threading and attachment support.
@@ -258,6 +333,9 @@ def _prepare_gmail_message(
         from_email: Optional sender email address
         from_name: Optional sender display name (e.g., "Peter Hartree")
         attachments: Optional list of attachments. Each can have 'path' (file path) OR 'content' (base64) + 'filename'
+        html_alternative: Optional HTML version of the body. When provided, creates a multipart/alternative
+            message so recipients see the HTML part (with full signature formatting) while plain text
+            is retained as a fallback.
 
     Returns:
         Tuple of (raw_message, thread_id) where raw_message is base64 encoded
@@ -272,10 +350,18 @@ def _prepare_gmail_message(
     if normalized_format not in {"plain", "html"}:
         raise ValueError("body_format must be either 'plain' or 'html'.")
 
+    # Build the body part: multipart/alternative when an HTML alternative is provided
+    if html_alternative:
+        body_part = MIMEMultipart("alternative")
+        body_part.attach(MIMEText(body, "plain"))
+        body_part.attach(MIMEText(html_alternative, "html"))
+    else:
+        body_part = MIMEText(body, normalized_format)
+
     # Use multipart if attachments are provided
     if attachments:
         message = MIMEMultipart()
-        message.attach(MIMEText(body, normalized_format))
+        message.attach(body_part)
 
         # Process attachments
         for attachment in attachments:
@@ -346,7 +432,7 @@ def _prepare_gmail_message(
                 logger.error(f"Failed to attach {filename or file_path}: {e}")
                 continue
     else:
-        message = MIMEText(body, normalized_format)
+        message = body_part
 
     message["Subject"] = reply_subject
 
@@ -1070,6 +1156,12 @@ async def send_gmail_message(
             description='Optional list of attachments. Each can have: "path" (file path, auto-encodes), OR "content" (standard base64, not urlsafe) + "filename". Optional "mime_type". Example: [{"path": "/path/to/file.pdf"}] or [{"filename": "doc.pdf", "content": "base64data", "mime_type": "application/pdf"}]',
         ),
     ] = None,
+    include_signature: Annotated[
+        bool,
+        Field(
+            description="If True, fetches and appends the user's Gmail signature (from Gmail settings) to the body. Defaults to False to avoid double-signatures when the LLM has already added a sign-off.",
+        ),
+    ] = False,
 ) -> str:
     """
     Sends an email using the user's Gmail account. Supports both new emails and replies with optional attachments.
@@ -1171,6 +1263,20 @@ async def send_gmail_message(
         f"[send_gmail_message] Invoked. Email: '{user_google_email}', Subject: '{subject}', Attachments: {len(attachments) if attachments else 0}"
     )
 
+    # Optionally append the user's Gmail signature before encoding
+    html_alternative = None
+    if include_signature:
+        signature = await _fetch_gmail_signature(service, from_email)
+        if signature:
+            if body_format == "html":
+                body = _append_signature_to_body(body, signature, "html")
+            else:
+                # Build multipart/alternative: plain text fallback + HTML with full signature.
+                # Capture original body before plain-text signature is appended so the
+                # HTML part doesn't end up with a double signature.
+                html_alternative = _plain_text_to_html(body) + "<br>--<br>" + signature
+                body = _append_signature_to_body(body, signature, "plain")
+
     # Prepare the email message
     # Use from_email (Send As alias) if provided, otherwise default to authenticated user
     sender_email = from_email or user_google_email
@@ -1187,6 +1293,7 @@ async def send_gmail_message(
         from_email=sender_email,
         from_name=from_name,
         attachments=attachments if attachments else None,
+        html_alternative=html_alternative,
     )
 
     send_body = {"raw": raw_message}
@@ -1268,6 +1375,12 @@ async def draft_gmail_message(
             description="Optional list of attachments. Each can have: 'path' (file path, auto-encodes), OR 'content' (standard base64, not urlsafe) + 'filename'. Optional 'mime_type' (auto-detected from path if not provided).",
         ),
     ] = None,
+    include_signature: Annotated[
+        bool,
+        Field(
+            description="If True, fetches and appends the user's Gmail signature (from Gmail settings) to the body. Defaults to False to avoid double-signatures when the LLM has already added a sign-off.",
+        ),
+    ] = False,
 ) -> str:
     """
     Creates a draft email in the user's Gmail account. Supports both new drafts and reply drafts with optional attachments.
@@ -1357,6 +1470,20 @@ async def draft_gmail_message(
         f"[draft_gmail_message] Invoked. Email: '{user_google_email}', Subject: '{subject}'"
     )
 
+    # Optionally append the user's Gmail signature before encoding
+    html_alternative = None
+    if include_signature:
+        signature = await _fetch_gmail_signature(service, from_email)
+        if signature:
+            if body_format == "html":
+                body = _append_signature_to_body(body, signature, "html")
+            else:
+                # Build multipart/alternative: plain text fallback + HTML with full signature.
+                # Capture original body before plain-text signature is appended so the
+                # HTML part doesn't end up with a double signature.
+                html_alternative = _plain_text_to_html(body) + "<br>--<br>" + signature
+                body = _append_signature_to_body(body, signature, "plain")
+
     # Prepare the email message
     # Use from_email (Send As alias) if provided, otherwise default to authenticated user
     sender_email = from_email or user_google_email
@@ -1373,6 +1500,7 @@ async def draft_gmail_message(
         from_email=sender_email,
         from_name=from_name,
         attachments=attachments,
+        html_alternative=html_alternative,
     )
 
     # Create a draft instead of sending
@@ -1389,6 +1517,125 @@ async def draft_gmail_message(
     draft_id = created_draft.get("id")
     attachment_info = f" with {len(attachments)} attachment(s)" if attachments else ""
     return f"Draft created{attachment_info}! Draft ID: {draft_id}"
+
+
+@server.tool()
+@handle_http_errors("delete_gmail_draft", service_type="gmail")
+@require_google_service("gmail", GMAIL_COMPOSE_SCOPE)
+async def delete_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[str, Field(description="ID of the draft to delete.")],
+) -> str:
+    """
+    Permanently deletes a Gmail draft.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        draft_id (str): The ID of the draft to delete.
+
+    Returns:
+        str: Confirmation message.
+    """
+    logger.info(
+        f"[delete_gmail_draft] Invoked. Email: '{user_google_email}', Draft ID: '{draft_id}'"
+    )
+
+    await asyncio.to_thread(
+        service.users().drafts().delete(userId="me", id=draft_id).execute
+    )
+    return f"Draft {draft_id} deleted successfully."
+
+
+@server.tool()
+@handle_http_errors("get_gmail_draft", is_read_only=True, service_type="gmail")
+@require_google_service("gmail", "gmail_read")
+async def get_gmail_draft(
+    service,
+    user_google_email: str,
+    draft_id: Annotated[str, Field(description="ID of the draft to retrieve.")],
+    body_format: Annotated[
+        Literal["plain", "html"],
+        Field(
+            description=(
+                "Format for the returned body. "
+                "'plain' (default) returns readable plain text, converting HTML when necessary. "
+                "'html' returns the raw HTML body so you can inspect Gmail's exact markup "
+                "(e.g. signature structure); falls back to plain text if no HTML part exists."
+            )
+        ),
+    ] = "plain",
+) -> str:
+    """
+    Retrieves the full content of a Gmail draft, including headers, body, and attachment metadata.
+
+    Use body_format='html' to inspect the raw HTML that Gmail stores (useful for understanding
+    signature structure or HTML formatting). Use body_format='plain' (default) for readable text.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        draft_id (str): The ID of the draft to retrieve.
+        body_format (str): 'plain' or 'html'. Defaults to 'plain'.
+
+    Returns:
+        str: Draft details including subject, recipients, body, and attachment metadata.
+    """
+    logger.info(
+        f"[get_gmail_draft] Invoked. Email: '{user_google_email}', Draft ID: '{draft_id}', "
+        f"body_format: '{body_format}'"
+    )
+
+    response = await asyncio.to_thread(
+        service.users().drafts().get(userId="me", id=draft_id, format="full").execute
+    )
+
+    message = response.get("message", {})
+    payload = message.get("payload", {})
+
+    headers = _extract_headers(payload, GMAIL_METADATA_HEADERS)
+    subject = headers.get("Subject", "(no subject)")
+    sender = headers.get("From", "(unknown sender)")
+    to = headers.get("To", "")
+    cc = headers.get("Cc", "")
+    rfc822_msg_id = headers.get("Message-ID", "")
+
+    bodies = _extract_message_bodies(payload)
+    text_body = bodies.get("text", "")
+    html_body = bodies.get("html", "")
+
+    if body_format == "html":
+        body_data = html_body if html_body.strip() else text_body or "[No body found]"
+    else:
+        body_data = _format_body_content(text_body, html_body)
+
+    attachments = _extract_attachments(payload)
+
+    content_lines = [
+        f"Draft ID: {draft_id}",
+        f"Subject: {subject}",
+        f"From:    {sender}",
+        f"Date:    {headers.get('Date', '(unknown date)')}",
+    ]
+
+    if rfc822_msg_id:
+        content_lines.append(f"Message-ID: {rfc822_msg_id}")
+    if to:
+        content_lines.append(f"To:      {to}")
+    if cc:
+        content_lines.append(f"Cc:      {cc}")
+
+    content_lines.append(f"\n--- BODY ({body_format.upper()}) ---\n{body_data}")
+
+    if attachments:
+        content_lines.append("\n--- ATTACHMENTS ---")
+        for i, att in enumerate(attachments, 1):
+            size_kb = att["size"] / 1024
+            content_lines.append(
+                f"{i}. {att['filename']} ({att['mimeType']}, {size_kb:.1f} KB)\n"
+                f"   Attachment ID: {att['attachmentId']}"
+            )
+
+    return "\n".join(content_lines)
 
 
 def _format_thread_content(thread_data: dict, thread_id: str) -> str:

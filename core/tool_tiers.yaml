@@ -12,6 +12,8 @@ gmail:
     - list_gmail_labels
     - manage_gmail_label
     - draft_gmail_message
+    - get_gmail_draft
+    - delete_gmail_draft
     - list_gmail_filters
     - create_gmail_filter
     - delete_gmail_filter
@@ -172,6 +174,20 @@ search:
     - search_custom_siterestrict
   complete:
     - get_search_engine_info
+
+directory:
+  core:
+    - search_directory_people
+    - get_directory_person
+    - list_directory_people
+  extended:
+    - admin_search_directory_users
+    - admin_get_directory_user
+    - admin_list_directory_groups
+  complete:
+    - admin_get_directory_group
+    - admin_list_directory_group_members
+    - admin_check_directory_group_membership
 
 appscript:
   core:

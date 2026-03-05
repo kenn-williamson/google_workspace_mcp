@@ -54,6 +54,7 @@ from auth.scopes import (
     SCRIPT_PROJECTS_READONLY_SCOPE,
     SCRIPT_DEPLOYMENTS_SCOPE,
     SCRIPT_DEPLOYMENTS_READONLY_SCOPE,
+    DIRECTORY_READONLY_SCOPE,
     has_required_scopes,
 )
 
@@ -413,6 +414,7 @@ SERVICE_CONFIGS = {
     "people": {"service": "people", "version": "v1"},
     "customsearch": {"service": "customsearch", "version": "v1"},
     "script": {"service": "script", "version": "v1"},
+    "admin": {"service": "admin", "version": "directory_v1"},
 }
 
 
@@ -462,6 +464,8 @@ SCOPE_GROUPS = {
     "script_projects": SCRIPT_PROJECTS_SCOPE,
     "script_deployments": SCRIPT_DEPLOYMENTS_SCOPE,
     "script_deployments_readonly": SCRIPT_DEPLOYMENTS_READONLY_SCOPE,
+    # Directory scopes
+    "directory_read": DIRECTORY_READONLY_SCOPE,
 }
 
 
