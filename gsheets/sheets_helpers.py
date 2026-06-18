@@ -517,6 +517,172 @@ def _format_sheet_hyperlink_section(
     return f"\n\nHyperlinks in range '{range_label}':\n" + "\n".join(lines) + suffix
 
 
+def _extract_cell_chips_from_grid(spreadsheet: dict) -> list[dict[str, Optional[str]]]:
+    """
+    Extract smart chips from spreadsheet grid data.
+
+    Returns a list of dictionaries with:
+        - "cell": cell A1 reference
+        - "kind": "person" or "rich_link"
+        - "value": the person's email or the rich link URI
+        - "mime_type": MIME type for rich links (None for person chips)
+
+    A single cell may contain multiple chips; each is returned as its own entry.
+    Non-chipped runs (which have an empty chip) are skipped.
+    """
+    chips: list[dict[str, Optional[str]]] = []
+    for sheet in spreadsheet.get("sheets", []) or []:
+        sheet_title = sheet.get("properties", {}).get("title") or "Unknown"
+        for grid in sheet.get("data", []) or []:
+            start_row = _coerce_int(grid.get("startRow"), default=0)
+            start_col = _coerce_int(grid.get("startColumn"), default=0)
+            for row_offset, row_data in enumerate(grid.get("rowData", []) or []):
+                if not row_data:
+                    continue
+                for col_offset, cell_data in enumerate(
+                    row_data.get("values", []) or []
+                ):
+                    if not cell_data:
+                        continue
+                    chip_runs = cell_data.get("chipRuns") or []
+                    if not chip_runs:
+                        continue
+                    cell_ref = _format_a1_cell(
+                        sheet_title, start_row + row_offset, start_col + col_offset
+                    )
+                    for run in chip_runs:
+                        if not isinstance(run, dict):
+                            continue
+                        chip = run.get("chip") or {}
+                        person = chip.get("personProperties")
+                        rich_link = chip.get("richLinkProperties")
+                        if person and person.get("email"):
+                            chips.append(
+                                {
+                                    "cell": cell_ref,
+                                    "kind": "person",
+                                    "value": person.get("email"),
+                                    "mime_type": None,
+                                }
+                            )
+                        elif rich_link and rich_link.get("uri"):
+                            chips.append(
+                                {
+                                    "cell": cell_ref,
+                                    "kind": "rich_link",
+                                    "value": rich_link.get("uri"),
+                                    "mime_type": rich_link.get("mimeType"),
+                                }
+                            )
+    return chips
+
+
+async def _fetch_sheet_chips(
+    service, spreadsheet_id: str, a1_range: str
+) -> list[dict[str, Optional[str]]]:
+    response = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            ranges=[a1_range],
+            includeGridData=True,
+            fields=(
+                "sheets(properties(title),data(startRow,startColumn,"
+                "rowData(values(chipRuns(startIndex,chip("
+                "personProperties(email,displayFormat),"
+                "richLinkProperties(uri,mimeType)))))))"
+            ),
+        )
+        .execute
+    )
+    return _extract_cell_chips_from_grid(response)
+
+
+def _format_sheet_chips_section(
+    *,
+    chips: list[dict[str, Optional[str]]],
+    range_label: str,
+    max_details: int = 50,
+) -> str:
+    """
+    Format a list of cell smart chips into a human-readable section.
+    """
+    if not chips:
+        return ""
+
+    lines = []
+    for item in chips[:max_details]:
+        cell = item.get("cell") or "(unknown cell)"
+        kind = item.get("kind")
+        value = item.get("value") or "(missing value)"
+        if kind == "person":
+            lines.append(f"- {cell}: person — {value}")
+        else:
+            mime_type = item.get("mime_type")
+            suffix = f" ({mime_type})" if mime_type else ""
+            lines.append(f"- {cell}: link — {value}{suffix}")
+
+    suffix = (
+        f"\n... and {len(chips) - max_details} more chips"
+        if len(chips) > max_details
+        else ""
+    )
+    return f"Smart chips in range '{range_label}':\n" + "\n".join(lines) + suffix
+
+
+def _build_chip_object(spec: dict) -> dict:
+    """
+    Build a Sheets API Chip object from a user-provided chip spec.
+
+    Accepted spec shapes (the ``type`` value is case-insensitive):
+        {"type": "person", "email": "name@example.com"}
+        {"type": "file" | "rich_link", "uri": "https://drive.google.com/..."}
+
+    Only person chips and Drive-file rich links can be written via the API;
+    other smart chip types (Maps, Calendar, finance, etc.) are read-only.
+    """
+    if not isinstance(spec, dict):
+        raise UserInputError(
+            f"Each chip must be an object, got {type(spec).__name__}."
+        )
+
+    chip_type = str(spec.get("type", "")).strip().lower()
+    if chip_type == "person":
+        email = spec.get("email")
+        if not email or not isinstance(email, str):
+            raise UserInputError("Person chips require a non-empty 'email'.")
+        return {"personProperties": {"email": email}}
+    if chip_type in {"file", "rich_link", "link"}:
+        uri = spec.get("uri")
+        if not uri or not isinstance(uri, str):
+            raise UserInputError(
+                "Rich link chips require a non-empty 'uri' (a Drive file URL)."
+            )
+        return {"richLinkProperties": {"uri": uri}}
+
+    raise UserInputError(
+        "Chip 'type' must be one of: 'person', 'file' (alias 'rich_link'). "
+        f"Got {spec.get('type')!r}."
+    )
+
+
+def _chip_placeholder_positions(text: str) -> list[int]:
+    """
+    Return the UTF-16 code unit offsets of each '@' placeholder in ``text``.
+
+    Smart chips are anchored to '@' placeholders in the cell's user-entered
+    text, and ChipRun.startIndex is measured in UTF-16 code units.
+    """
+    positions: list[int] = []
+    offset = 0
+    for char in text:
+        if char == "@":
+            positions.append(offset)
+        # Number of UTF-16 code units for this character (2 bytes each).
+        offset += len(char.encode("utf-16-le")) // 2
+    return positions
+
+
 def _color_to_hex(color: Optional[dict]) -> Optional[str]:
     """
     Convert a Sheets color object back to #RRGGBB hex string for display.

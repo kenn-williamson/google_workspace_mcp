@@ -19,11 +19,15 @@ from gsheets.sheets_helpers import (
     CONDITION_TYPES,
     _a1_range_for_values,
     _build_boolean_rule,
+    _build_chip_object,
     _build_gradient_rule,
+    _chip_placeholder_positions,
     _fetch_detailed_sheet_errors,
+    _fetch_sheet_chips,
     _fetch_sheet_hyperlinks,
     _fetch_sheets_with_rules,
     _format_conditional_rules_section,
+    _format_sheet_chips_section,
     _format_sheet_hyperlink_section,
     _format_sheet_error_section,
     _parse_a1_range,
@@ -726,6 +730,312 @@ async def format_sheet_range(
         f"Applied formatting to range '{result['range_name']}' in spreadsheet "
         f"{result['spreadsheet_id']} for {user_google_email}: {result['summary']}."
     )
+
+
+@server.tool()
+@handle_http_errors("merge_cells", service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def merge_cells(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    range_name: str,
+    merge_type: str = "MERGE_ALL",
+) -> str:
+    """
+    Merges a range of cells in a Google Sheet.
+
+    Uses the Sheets API mergeCells batchUpdate request. The value in the
+    top-left cell is preserved and other cells in the range are cleared. If no
+    sheet name is provided, the first sheet is used.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        range_name (str): A1-style range to merge (optionally with sheet name,
+            e.g. "Sheet1!A1:C1"). Required.
+        merge_type (str): How to merge the range - MERGE_ALL (one merged cell),
+            MERGE_COLUMNS (merge each column vertically), or MERGE_ROWS (merge
+            each row horizontally). Defaults to "MERGE_ALL".
+
+    Returns:
+        str: Confirmation of the merge operation.
+    """
+    logger.info(
+        "[merge_cells] Invoked. Email: '%s', Spreadsheet: %s, Range: %s, MergeType: %s",
+        user_google_email,
+        spreadsheet_id,
+        range_name,
+        merge_type,
+    )
+
+    allowed_merge_types = {"MERGE_ALL", "MERGE_COLUMNS", "MERGE_ROWS"}
+    merge_type_normalized = merge_type.upper()
+    if merge_type_normalized not in allowed_merge_types:
+        raise UserInputError(
+            f"merge_type must be one of {sorted(allowed_merge_types)}."
+        )
+
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title))",
+        )
+        .execute
+    )
+    sheets = metadata.get("sheets", [])
+    grid_range = _parse_a1_range(range_name, sheets)
+
+    request_body = {
+        "requests": [
+            {"mergeCells": {"range": grid_range, "mergeType": merge_type_normalized}}
+        ]
+    }
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body=request_body)
+        .execute
+    )
+
+    text_output = (
+        f"Merged ({merge_type_normalized}) cells in range '{range_name}' in "
+        f"spreadsheet {spreadsheet_id} for {user_google_email}."
+    )
+    logger.info(
+        "[merge_cells] Merged range '%s' for %s.", range_name, user_google_email
+    )
+    return text_output
+
+
+@server.tool()
+@handle_http_errors("unmerge_cells", service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def unmerge_cells(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    range_name: str,
+) -> str:
+    """
+    Unmerges any merged cells within a range in a Google Sheet.
+
+    Uses the Sheets API unmergeCells batchUpdate request. If no sheet name is
+    provided, the first sheet is used.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        range_name (str): A1-style range to unmerge (optionally with sheet name,
+            e.g. "Sheet1!A1:C1"). Required.
+
+    Returns:
+        str: Confirmation of the unmerge operation.
+    """
+    logger.info(
+        "[unmerge_cells] Invoked. Email: '%s', Spreadsheet: %s, Range: %s",
+        user_google_email,
+        spreadsheet_id,
+        range_name,
+    )
+
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title))",
+        )
+        .execute
+    )
+    sheets = metadata.get("sheets", [])
+    grid_range = _parse_a1_range(range_name, sheets)
+
+    request_body = {"requests": [{"unmergeCells": {"range": grid_range}}]}
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body=request_body)
+        .execute
+    )
+
+    text_output = (
+        f"Unmerged cells in range '{range_name}' in spreadsheet "
+        f"{spreadsheet_id} for {user_google_email}."
+    )
+    logger.info(
+        "[unmerge_cells] Unmerged range '%s' for %s.", range_name, user_google_email
+    )
+    return text_output
+
+
+@server.tool()
+@handle_http_errors("read_sheet_chips", is_read_only=True, service_type="sheets")
+@require_google_service("sheets", "sheets_read")
+async def read_sheet_chips(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    range_name: str = "A1:Z1000",
+) -> str:
+    """
+    Reads smart chips from a range in a Google Sheet.
+
+    Smart chips are not returned by ordinary value reads. This tool fetches the
+    grid's chipRuns metadata and reports each chip's location and target:
+    person chips (email) and rich link chips (URI + MIME type, e.g. Drive
+    files, Calendar events, Maps places). If no sheet name is provided in
+    range_name, the first sheet is used.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        range_name (str): The range to scan (e.g., "Sheet1!A1:D10", "A1:D10").
+            Defaults to "A1:Z1000".
+
+    Returns:
+        str: A formatted list of the smart chips found in the range.
+    """
+    logger.info(
+        "[read_sheet_chips] Invoked. Email: '%s', Spreadsheet: %s, Range: %s",
+        user_google_email,
+        spreadsheet_id,
+        range_name,
+    )
+
+    chips = await _fetch_sheet_chips(service, spreadsheet_id, range_name)
+    if not chips:
+        return (
+            f"No smart chips found in range '{range_name}' of spreadsheet "
+            f"{spreadsheet_id} for {user_google_email}."
+        )
+
+    section = _format_sheet_chips_section(chips=chips, range_label=range_name)
+    return (
+        f"Found {len(chips)} smart chip(s) in range '{range_name}' of spreadsheet "
+        f"{spreadsheet_id} for {user_google_email}:\n{section}"
+    )
+
+
+@server.tool()
+@handle_http_errors("write_sheet_chips", service_type="sheets")
+@require_google_service("sheets", "sheets_write")
+async def write_sheet_chips(
+    service,
+    user_google_email: str,
+    spreadsheet_id: str,
+    cell: str,
+    chips: Union[str, List[dict]],
+    text: Optional[str] = None,
+) -> str:
+    """
+    Writes smart chips into a single cell of a Google Sheet.
+
+    The API only supports writing person chips (by email) and Drive-file rich
+    link chips; other smart chip types (Maps, Calendar, finance, etc.) are
+    read-only and cannot be created. Each chip is anchored to an "@" placeholder
+    in the cell text. Writing this cell replaces its existing value and chips.
+
+    Args:
+        user_google_email (str): The user's Google email address. Required.
+        spreadsheet_id (str): The ID of the spreadsheet. Required.
+        cell (str): A1 reference of the single target cell (optionally with a
+            sheet name, e.g. "Sheet1!B2"). Required.
+        chips (Union[str, List[dict]]): The chips to insert, as a list (or JSON
+            string) of specs. Person: {"type": "person", "email": "a@b.com"}.
+            Drive file: {"type": "file", "uri": "https://drive.google.com/..."}.
+        text (Optional[str]): Cell text containing one "@" placeholder per chip,
+            in order (e.g. "Owner: @"). If omitted, the placeholders are joined
+            with ", " (one chip per cell by default).
+
+    Returns:
+        str: Confirmation of the chips written.
+    """
+    logger.info(
+        "[write_sheet_chips] Invoked. Email: '%s', Spreadsheet: %s, Cell: %s",
+        user_google_email,
+        spreadsheet_id,
+        cell,
+    )
+
+    if isinstance(chips, str):
+        try:
+            chips = json.loads(chips)
+        except json.JSONDecodeError as e:
+            raise UserInputError(f"Invalid JSON format for chips: {e}")
+    if not isinstance(chips, list) or not chips:
+        raise UserInputError("'chips' must be a non-empty list of chip specs.")
+
+    chip_objects = [_build_chip_object(spec) for spec in chips]
+
+    if text is None:
+        text = ", ".join(["@"] * len(chip_objects))
+
+    positions = _chip_placeholder_positions(text)
+    if len(positions) != len(chip_objects):
+        raise UserInputError(
+            f"'text' must contain exactly one '@' placeholder per chip: "
+            f"found {len(positions)} placeholder(s) for {len(chip_objects)} chip(s)."
+        )
+
+    metadata = await asyncio.to_thread(
+        service.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="sheets(properties(sheetId,title))",
+        )
+        .execute
+    )
+    sheets = metadata.get("sheets", [])
+    grid_range = _parse_a1_range(cell, sheets)
+
+    chip_runs = [
+        {"startIndex": pos, "chip": chip}
+        for pos, chip in zip(positions, chip_objects)
+    ]
+
+    request_body = {
+        "requests": [
+            {
+                "updateCells": {
+                    "start": {
+                        "sheetId": grid_range["sheetId"],
+                        "rowIndex": grid_range.get("startRowIndex", 0),
+                        "columnIndex": grid_range.get("startColumnIndex", 0),
+                    },
+                    "rows": [
+                        {
+                            "values": [
+                                {
+                                    "userEnteredValue": {"stringValue": text},
+                                    "chipRuns": chip_runs,
+                                }
+                            ]
+                        }
+                    ],
+                    "fields": "userEnteredValue,chipRuns",
+                }
+            }
+        ]
+    }
+
+    await asyncio.to_thread(
+        service.spreadsheets()
+        .batchUpdate(spreadsheetId=spreadsheet_id, body=request_body)
+        .execute
+    )
+
+    text_output = (
+        f"Wrote {len(chip_objects)} smart chip(s) to cell '{cell}' in spreadsheet "
+        f"{spreadsheet_id} for {user_google_email}."
+    )
+    logger.info(
+        "[write_sheet_chips] Wrote %d chip(s) to '%s' for %s.",
+        len(chip_objects),
+        cell,
+        user_google_email,
+    )
+    return text_output
 
 
 @server.tool()
